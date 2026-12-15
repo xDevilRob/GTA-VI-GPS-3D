@@ -134,6 +134,7 @@ local surface_age = 0
 local surface_hits, surface_misses = 0, 0
 local surface_min, surface_max = math.huge, -math.huge
 local projected_segments = {}
+local projection_generation = 0
 local projected_at = nil
 local hidden_reason = nil
 local last_hud_error = nil
@@ -258,7 +259,7 @@ vise.on_tick(function(dt)
 		cached_route_age += step
 		surface_age += step
 		if surface_age >= 1 then
-			surface_cache = {}
+			table.clear(surface_cache)
 			surface_age = 0
 		end
 		visual_elapsed += step
@@ -267,10 +268,13 @@ vise.on_tick(function(dt)
 			projection_elapsed = projection_elapsed % PROJECTION_INTERVAL
 			world_segments = build_projected_segments(snapshot, player_position, player_in_vehicle)
 		end
-		if rebuilt or visual_elapsed >= visual_interval then
+		local patterned = settings.style == 2 or settings.style == 4
+		local visual_step = patterned and math.max(visual_interval, 0.05) or visual_interval
+		if rebuilt or visual_elapsed >= visual_step then
 			visual_elapsed = 0
 			projected_at = uptime_ms()
 			projected_segments = reproject_world(world_segments)
+			projection_generation += 1
 		end
 	end)
 	if not ok then
@@ -442,8 +446,10 @@ local function collision_clear(cx, cy, cz, point, z)
 	return "blocked"
 end
 
-local function project(point, z)
-	local bx, by = buffer.create(8), buffer.create(8)
+local bx, by = buffer.create(8), buffer.create(8)
+local function project(point, z, output)
+	buffer.writef32(bx, 0, 0/0)
+	buffer.writef32(by, 0, 0/0)
 	local visible = native("GRAPHICS::GET_SCREEN_COORD_FROM_WORLD_COORD",
 		"v3,buf,buf->b", point.x, point.y, z, bx, by)
 	if visible ~= true then projection_failures += 1; return nil end
@@ -452,7 +458,9 @@ local function project(point, z)
 		projection_failures += 1
 		return nil
 	end
-	return {x=x, y=y}
+	output = output or {}
+	output.x, output.y = x, y
+	return output
 end
 
 build_projected_segments = function(route_snapshot, position, in_vehicle)
@@ -675,21 +683,34 @@ local function report_metric(name, samples, value)
 end
 
 local projection_cpu = {}
+-- Keep the HUD upload identity distinct while reusing projection storage.
+local projection_buffers = {{}, {}}
+local projection_pools = {{}, {}}
+local projection_buffer_index = 1
 reproject_world = function(world)
-	local result, last_world, last_screen = {}, nil, nil
-	local function section(world_section)
-		local left = project(world_section.left, world_section.z)
-		local right = project(world_section.right, world_section.z)
-		if left and right then return {left=left,right=right,alpha=world_section.alpha} end
-		ray_stats.edge_reject += 1
-		return nil
-	end
+	projection_buffer_index = 3 - projection_buffer_index
+	local result = projection_buffers[projection_buffer_index]
+	local pool = projection_pools[projection_buffer_index]
+	table.clear(result)
 	for _, pair in ipairs(world) do
-		local left
-		if pair[1] == last_world then left = last_screen else left = section(pair[1]) end
-		local right = section(pair[2])
-		if left and right then result[#result+1] = {left,right} end
-		last_world, last_screen = pair[2], right
+		local index = #result + 1
+		local screen = pool[index]
+		if not screen then
+			screen = {{left={},right={}}, {left={},right={}}}
+			pool[index] = screen
+		end
+		local visible = true
+		for side = 1, 2 do
+			local section, target = pair[side], screen[side]
+			if not project(section.left, section.z, target.left)
+				or not project(section.right, section.z, target.right) then
+				ray_stats.edge_reject += 1
+				visible = false
+				break
+			end
+			target.alpha = section.alpha
+		end
+		if visible then result[index] = screen end
 	end
 	local finished = projected_at and uptime_ms()
 	if finished and #world > 0 then report_metric("projection CPU", projection_cpu, finished-projected_at) end
@@ -698,7 +719,7 @@ end
 
 local projection_ages, upload_cpu = {}, {}
 -- Rasterize projected world-space triangles into the documented VISE RGBA canvas.
-local canvas_width, canvas_height = 960, 540
+local canvas_width, canvas_height = 768, 432
 local pixels = buffer.create(canvas_width * canvas_height * 4)
 local canvas = nil
 local uploaded_segments = nil
@@ -722,7 +743,7 @@ local function record_hud_interval(now)
 		local n = #hud_intervals
 		log(string.format("HUD callback interval samples=%d avg=%.2f p95=%.2f p99=%.2f ms",
 			n, hud_interval_sum/n, hud_intervals[math.ceil(n*0.95)], hud_intervals[math.ceil(n*0.99)]))
-		hud_intervals = {}
+		table.clear(hud_intervals)
 		hud_interval_sum = 0
 	end
 end
@@ -782,7 +803,7 @@ vise.ui.on_hud(function()
 		local width, height = vise.ui.viewport_size()
 		if width <= 0 or height <= 0 then return end
 		if canvas == nil then canvas = assert(vise.ui.canvas_create(canvas_width, canvas_height), "ribbon canvas unavailable") end
-		if uploaded_segments ~= projected_segments then
+		if uploaded_segments ~= projection_generation then
 			local started = uptime_ms()
 			buffer.fill(pixels, 0, 0)
 			for _, segment in ipairs(projected_segments) do
@@ -795,7 +816,7 @@ vise.ui.on_hud(function()
 			assert(vise.ui.canvas_update(canvas, pixels), "ribbon canvas update failed")
 			local upload_finished = upload_started and uptime_ms()
 			if upload_finished then report_metric("canvas upload CPU", upload_cpu, upload_finished-upload_started) end
-			uploaded_segments = projected_segments
+			uploaded_segments = projection_generation
 		end
 		local intensity = settings.brightness
 		if settings.outline then
@@ -845,18 +866,6 @@ local function selected_color()
 	end
 	return nil, "Personalizada"
 end
-local function update_color_labels()
-	local _, name = selected_color()
-	page:set_label("color_previous", "< Cor anterior")
-	page:set_label("color_next", "Cor: " .. name .. " >")
-end
-local function refresh_labels()
-	update_color_labels()
-	page:set_label("style", "Estilo: " .. styles[settings.style])
-	for _, key in ipairs({"enabled", "vehicle_only", "outline"}) do
-		page:set_toggle(key, settings[key])
-	end
-end
 page:add_toggle("enabled", "Ativar GPS 3D", "", settings.enabled, function(value)
 	settings.enabled = value
 	save()
@@ -867,9 +876,8 @@ for index, name in ipairs(styles) do
 		save()
 	end)
 end
-page:add_action("style", "Estilo: " .. styles[settings.style], "Alternar estilo", function()
+page:add_action("style", "Proximo estilo", "Alternar estilo", function()
 	settings.style = settings.style % #styles + 1
-	refresh_labels()
 	save()
 end)
 for _, option in ipairs({{"vehicle_only","Somente no veiculo"},{"outline","Contorno"}}) do
@@ -883,16 +891,14 @@ local function cycle_color(direction)
 	local index = selected_color() or (direction > 0 and 0 or 1)
 	local color = palette[(index - 1 + direction) % #palette + 1]
 	settings.red, settings.green, settings.blue = color[2], color[3], color[4]
-	update_color_labels()
 	save()
 end
 page:add_action("color_previous", "< Cor anterior", "Voltar na paleta", function()
 	cycle_color(-1)
 end)
-page:add_action("color_next", "Proxima cor >", "Avancar na paleta", function()
+page:add_action("color_next", "Cor seguinte >", "Avancar na paleta", function()
 	cycle_color(1)
 end)
-update_color_labels()
 local adjustments = {
 	{"width","Largura (m)",0.1}, {"arrow_size","Setas (m)",0.2}, {"spacing","Espacamento (m)",1},
 	{"distance","Alcance (m)",10}, {"fade","Fade (m)",5},
@@ -910,19 +916,31 @@ for _, option in ipairs(adjustments) do
 	end
 end
 page:add_action("reset", "Restaurar padroes", "", function()
+	for _, key in ipairs({"enabled", "vehicle_only", "outline"}) do
+		page:set_toggle(key, defaults[key])
+	end
 	settings = table.clone(defaults)
-	refresh_labels()
 	save()
 end)
 local next_menu_poll = 0
 local menu_ready = false
+local read_ok, last_menu_command = pcall(vise.menu.poll_cmd)
+if not read_ok then last_menu_command = nil end
 vise.on_tick(function()
 	local now = uptime_ms() or 0
 	if now < next_menu_poll then return end
 	next_menu_poll = now + 125
 	local ok, synced = pcall(function()
-		local command = bridge:poll()
-		if command and command.menu_id == "gps3d_navigation" then refresh_labels() end
+		local raw = vise.menu.poll_cmd()
+		local command
+		if raw and raw ~= last_menu_command then
+			last_menu_command = raw
+			command = bridge:dispatch_command_json(raw)
+		end
+		if command and command.menu_id == "gps3d_navigation" then
+			local _, name = selected_color()
+			log(string.format("menu action=%s style=%s color=%s", command.item_id, styles[settings.style], name))
+		end
 		return bridge:sync()
 	end)
 	if ok and synced and not menu_ready then
@@ -930,4 +948,4 @@ vise.on_tick(function()
 		log("GPS 3D Navigation registered in Extensions & Custom Menus")
 	end
 end)
-log("loaded; revision ribbon-7-palette")
+log("loaded; revision ribbon-7-memory2")
